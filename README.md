@@ -1,13 +1,39 @@
-# How to use
+# webapp
 
-`webapp add "YouTube Music" music.youtube.com ~/Pictures/ytm.png   # local icon`
+## Install
 
-`webapp add "ChatGPT" https://chatgpt.com https://example.com/logo.png  # icon from a URL`
+```bash
+install -Dm755 webapp ~/.local/bin/webapp
+```
 
-`webapp add "Gmail" mail.google.com ""      # empty icon = uses the site's favicon`
+Make sure `~/.local/bin` is on your `PATH`.
 
-`webapp                                     # asks you for the name, link and icon`
+## Usage
 
-`webapp list`
+**Add a web app**
+```bash
+webapp add "Google Calendar" https://calendar.google.com ~/Pictures/calendar.png
+```
+Name, link, then icon. The icon can be a file, an image link, or `""` to use the site's own icon.
 
-`webapp rm "Gmail"`
+**Add with prompts**
+```bash
+webapp
+```
+Asks for the name, link and icon.
+
+**List web apps**
+```bash
+webapp list
+```
+
+**Remove a web app**
+```bash
+webapp rm "Google Calendar"
+```
+Deletes the launcher and its icon.
+
+**Use a specific browser**
+```bash
+WEBAPP_BROWSER=brave-origin webapp add "Gmail" https://mail.google.com ""
+```
