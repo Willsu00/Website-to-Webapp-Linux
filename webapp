@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# webapp — turn a URL into a launchable web app (.desktop entry) for fuzzel & friends.
+#
+# Usage:
+#   webapp add  "<Name>" <url> [icon]   # icon = local file, image URL, or omit to grab the site's favicon
+#   webapp list
+#   webapp remove "<Name>"
+#
+# Running `webapp` with no arguments prompts for everything.
+# Override the browser with:  WEBAPP_BROWSER=brave webapp add ...
+
+set -euo pipefail
+
+APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/webapps"
+PROFILE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/webapp-profiles"
+PREFIX="webapp-"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+slugify() {
+    echo "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'
+}
+
+# Find a Chromium-based browser (they support --app= for a chromeless window).
+find_browser() {
+    if [[ -n "${WEBAPP_BROWSER:-}" ]]; then
+        command -v "$WEBAPP_BROWSER" >/dev/null || die "WEBAPP_BROWSER '$WEBAPP_BROWSER' not found"
+        echo "$WEBAPP_BROWSER"; return
+    fi
+    local b
+    for b in brave-origin brave-origin-beta brave-origin-nightly brave-browser-origin \
+             chromium chromium-browser google-chrome-stable google-chrome brave brave-browser \
+             vivaldi-stable vivaldi microsoft-edge-stable thorium-browser; do
+        command -v "$b" >/dev/null && { echo "$b"; return; }
+    done
+    # Flatpak fallbacks
+    if command -v flatpak >/dev/null; then
+        local id
+        for id in org.chromium.Chromium com.google.Chrome com.brave.Browser; do
+            flatpak info "$id" &>/dev/null && { echo "flatpak run $id"; return; }
+        done
+    fi
+    command -v firefox >/dev/null && { echo "firefox"; return; }
+    die "no supported browser found. Install chromium or firefox, or set WEBAPP_BROWSER."
+}
+
+# Firefox has no --app mode, so each web app gets its own small profile
+# with the tab bar and toolbars hidden. Logins are per web app.
+make_firefox_profile() {
+    local dir="$1"
+    mkdir -p "$dir/chrome"
+    cat > "$dir/user.js" <<'EOF'
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("browser.tabs.inTitlebar", 0);
+user_pref("sidebar.revamp", false);
+user_pref("browser.toolbars.bookmarks.visibility", "never");
+EOF
+    cat > "$dir/chrome/userChrome.css" <<'EOF'
+/* Hide everything except the page itself */
+#TabsToolbar, #nav-bar, #PersonalToolbar, #titlebar,
+#sidebar-box, #sidebar-main, #sidebar-header { visibility: collapse !important; }
+EOF
+}
+
+fetch_icon() {
+    local src="$1" url="$2" slug="$3" dest ext
+    mkdir -p "$ICON_DIR"
+
+    if [[ -z "$src" ]]; then
+        # No icon given: pull a large favicon for the site's domain
+        local domain
+        domain=$(echo "$url" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')
+        src="https://www.google.com/s2/favicons?domain=${domain}&sz=256"
+        ext="png"
+    elif [[ -f "$src" ]]; then
+        ext="${src##*.}"
+        dest="$ICON_DIR/$slug.$ext"
+        cp -- "$src" "$dest"
+        echo "$dest"; return
+    else
+        ext="${src##*.}"; ext="${ext%%\?*}"
+        [[ "$ext" =~ ^(png|svg|jpg|jpeg|ico|webp)$ ]] || ext="png"
+    fi
+
+    [[ "$src" =~ ^https?:// ]] || die "icon '$src' is not a file or URL"
+    dest="$ICON_DIR/$slug.$ext"
+    curl -fsSL --max-time 15 -o "$dest" "$src" || die "couldn't download icon from $src"
+    echo "$dest"
+}
+
+cmd_add() {
+    local name="${1:-}" url="${2:-}" icon="${3:-}"
+    [[ -n "$name" ]] || read -rp "Name: " name
+    [[ -n "$url"  ]] || read -rp "URL: " url
+    if [[ $# -lt 3 ]]; then
+        read -rp "Icon (file path or image URL, blank = site favicon): " icon
+    fi
+    icon="${icon/#\~/$HOME}"
+
+    [[ -n "$name" && -n "$url" ]] || die "name and URL are required"
+    [[ "$url" =~ ^https?:// ]] || url="https://$url"
+
+    local slug browser icon_path file
+    slug=$(slugify "$name")
+    browser=$(find_browser)
+    icon_path=$(fetch_icon "$icon" "$url" "$slug")
+    file="$APP_DIR/$PREFIX$slug.desktop"
+    mkdir -p "$APP_DIR"
+
+    # .desktop Exec rules: quotes must wrap a whole argument, and a literal % is written %%
+    local exec_url="${url//%/%%}" exec_line
+    if [[ "$browser" == firefox ]]; then
+        local profile="$PROFILE_DIR/$slug"
+        make_firefox_profile "$profile"
+        exec_line="firefox --no-remote --profile \"$profile\" --class WebApp-$slug --name WebApp-$slug \"$exec_url\""
+    else
+        exec_line="$browser \"--app=$exec_url\" --class=WebApp-$slug --name=WebApp-$slug"
+    fi
+
+    cat > "$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=Web app for $url
+Exec=$exec_line
+Icon=$icon_path
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=WebApp-$slug
+X-WebApp-URL=$url
+EOF
+    chmod +x "$file"
+    command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" 2>/dev/null || true
+
+    echo "✓ Created '$name'"
+    echo "  launcher: $file"
+    echo "  icon:     $icon_path"
+    echo "  browser:  $browser"
+}
+
+cmd_list() {
+    shopt -s nullglob
+    local f found=0
+    for f in "$APP_DIR"/$PREFIX*.desktop; do
+        found=1
+        printf '%-25s %s\n' "$(grep -m1 '^Name=' "$f" | cut -d= -f2-)" \
+                            "$(grep -m1 '^X-WebApp-URL=' "$f" | cut -d= -f2-)"
+    done
+    (( found )) || echo "No web apps yet."
+}
+
+cmd_remove() {
+    local name="${1:-}"
+    [[ -n "$name" ]] || read -rp "Name to remove: " name
+    local slug; slug=$(slugify "$name")
+    [[ -n "$slug" ]] || die "invalid name"
+    local file="$APP_DIR/$PREFIX$slug.desktop"
+    [[ -f "$file" ]] || die "no web app called '$name' (try: webapp list)"
+    rm -f -- "$file" "$ICON_DIR/$slug".*
+    [[ -d "$PROFILE_DIR/$slug" ]] && rm -rf -- "${PROFILE_DIR:?}/$slug"
+    echo "✓ Removed '$name'"
+}
+
+case "${1:-}" in
+    add)            shift; cmd_add "$@" ;;
+    list|ls)        cmd_list ;;
+    remove|rm)      shift; cmd_remove "$@" ;;
+    ""|-i)          cmd_add ;;
+    -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)              die "unknown command '$1' (see: webapp --help)" ;;
+esac
